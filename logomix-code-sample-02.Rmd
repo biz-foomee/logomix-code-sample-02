@@ -1,0 +1,974 @@
+---
+title: "logomix-sample-02"
+author: "KT"
+date: "2026-11-29"
+output: html_document
+---
+
+## Setup package
+
+```{r}
+targetPackages <- c('data.table',
+                    'dplyr',
+                    'effsize',
+                    'factoextra',
+                    'FSA',
+                    'janitor',
+                    'ggbeeswarm',
+                    'ggforce',
+                    'ggfortify',
+                    'gghighlight',
+                    'ggplot2', 
+                    'ggpubr',
+                    'ggpmisc',
+                    'ggrepel',
+                    'gridExtra',
+                    'gt',
+                    'magrittr',
+                    'patchwork',
+                    'plot3D',
+                    'purrr',
+                    'reader',
+                    'readxl',
+                    'showtext',
+                    'stringr',
+                    'tibble',
+                    'tidyr',
+                    'zoo') 
+
+newPackages <- targetPackages[!(targetPackages %in% 
+                                  installed.packages()[,"Package"])]
+if(length(newPackages))
+  install.packages(newPackages, repos = "http://cran.us.r-project.org")
+for(package in targetPackages)
+  library(package, character.only = T)
+options(scipen = 10000)
+```
+
+# UMA Lot
+
+```{r}
+## 年度並び
+mth.fisY <- c("Apr", "May", "Jun", "Jul", "Aug", "Sep",
+              "Oct", "Nov", "Dec", "Jan", "Feb", "Mar")
+
+## UMAロット表
+ulot <- tibble(
+  LastWard = LETTERS[1:12],
+  mth.dgt  = sprintf("%02d", 1:12),
+  month    = month.abb
+)
+
+DgttoAbb <- setNames(ulot$month, ulot$mth.dgt)
+LWtoDgt  <- setNames(ulot$mth.dgt, ulot$LastWard)
+
+## HbA1c calibrator & control
+uacc <- tibble(
+  item = c(paste0("cal Lv.", 1:5), "8L", "8H", "9L", "OR", "PI"),
+  conc = c(0, 6.0, 8.1, 12.3, 16.2, 4.3, 8.2, 6.9, 11.3, 16.5)
+)
+
+a1cCal <- c(0, 6.0, 8.1, 12.3, 16.2)
+
+ulot.a1c <- ulot |>
+  select(mth.dgt, month) |>           # R2 と 出荷量（バッチサイズ）だけ残す
+  rename(month = mth.dgt,
+         mth.dgt = month)   # 例：lot_number → R2 に揃える
+
+#関数
+calc_gap <- function(df1, df2) {
+  df <- inner_join(df1, df2, by = "conc", suffix = c("_1", "_2"))
+  if (nrow(df) == 0) return(NA_real_)
+  max(abs(df$meas_1 - df$meas_2))
+}
+
+calc_rmse <- function(df1, df2) {
+  df <- inner_join(df1, df2, by = "conc", suffix = c("_1", "_2"))
+  if (nrow(df) == 0) return(NA_real_)
+  sqrt(mean((df$meas_1 - df$meas_2)^2, na.rm = TRUE))
+}
+```
+
+```{r}
+## import
+a1cPrev.acc <- read_excel("D:/R/data/inventory_data/hba1c2/HbA1c_InternalQC.xlsx",
+                          sheet = "A1c(2comp-UMA)", skip = 1, guess_max = 10000
+                          )
+
+a1cPrev.ori <- data.frame(t(a1cPrev.acc)) %>%
+  .[-c(437:439), -c(29:108)] %>%
+  setnames(c("Date", "R1", "R2", "Prim_Ab", "Sec_Ab", "Cal",
+             rep(c("delta", "initial"), time = 10),
+             "R2_pH", "buf_Lot")) %>%
+  .[-1,] %>%
+  .[!.$R2 == "001ADB",] %>%
+  remove_rownames() %>%
+  na.locf() %>% unique() %>%
+  transform(Date = as.Date(as.numeric(Date, na.rm = TRUE), origin="1899-12-30")) %>%
+  pivot_longer(col = !c(Date, R1, R2, Prim_Ab, Sec_Ab, R2_pH, buf_Lot, Cal), 
+               names_to = "OD", values_to = "meas") %>%
+  transform(ID = rep(1:2, each = 2)) %>%
+  transform(conc = rep(a1cCal, each = 4)) %>%
+  mutate(OD = str_replace(OD, ".\\d$", "")) %>%
+  mutate(meas = as.numeric(meas)) %>%
+  transform(LastWard = substr(R2, nchar(R2), nchar(R2))) %>%
+  transform(month = str_replace_all(LastWard, LWtoDgt)) %>%
+  group_by(R2) %>% arrange(Date) %>%
+  mutate(Insp = row_number()) %>%
+  mutate(Insp = case_when(
+    Insp <= 20 ~ "1st",
+    Insp > 20 & Insp <= 40 ~ "2nd",
+    Insp > 40 & Insp <= 60 ~ "3rd",
+    Insp > 60 ~ "4th"
+  )) %>%
+  ungroup()
+
+## --- 抗体ブランド判定関数（自分専用） ---
+detect_brand <- function(ab) {
+  case_when(
+    grepl("P\\d{8}$", ab) ~ "Fitzgerald",
+    grepl("^\\d{3}/", ab) ~ "ADVY",
+    grepl("^\\d{4}-\\d{6}", ab) ~ "ATTO_MOL",
+    grepl("^\\d{2}\\w{1}\\d", ab) ~ "Takanashi-K",
+    grepl("^MM", ab) ~ "Kitayama-L",
+    grepl("\\d{3}\\w{3}", ab) ~ "UMA",
+    TRUE ~ "unknown"
+  )
+}
+
+# 複数ロットをブランドに変換する関数
+map_to_brand <- function(x, dict) {
+  # カンマで分割
+  parts <- str_split(x, ",")[[1]]
+  # 各ロットを辞書でブランドに変換
+  brands <- dict[parts]
+  # NAは"unknown"に置換
+  brands[is.na(brands)] <- "unknown"
+  # カンマで再結合
+  paste(brands, collapse = ",")
+}
+
+## --- 抗体リスト作成 ---
+Ab.list <- tibble(
+  Ab = c(
+    unique(str_split_fixed(a1cPrev.ori$Prim_Ab, ",", 2)[,1]),
+    unique(str_split_fixed(a1cPrev.ori$Prim_Ab, ",", 2)[,2]),
+    unique(str_split_fixed(a1cPrev.ori$Sec_Ab, ",", 1))
+  )
+) |>
+  mutate(bland = detect_brand(Ab)) |>
+  filter(bland != "unknown")
+
+## --- ブランド名置換 ---
+Abtobl <- setNames(Ab.list$bland, Ab.list$Ab)
+
+# 重複ブランドをひとつにまとめる関数
+collapse_same_brand <- function(x) {
+  # カンマで分割
+  parts <- str_split(x, ",")[[1]]
+  # ユニーク化
+  uniq <- unique(parts)
+  # 再結合
+  paste(uniq, collapse = ",")
+}
+
+# 例: Prim_bland列に適用
+a1cPrev.ori_2 <- a1cPrev.ori |>
+  mutate(
+    Prim_bland = recode(Prim_Ab, !!!Abtobl),
+    Sec_bland  = recode(Sec_Ab, !!!Abtobl)
+  ) |>
+    mutate(
+    Prim_bland = sapply(Prim_Ab, map_to_brand, dict = Abtobl),
+    Sec_bland  = sapply(Sec_Ab, map_to_brand, dict = Abtobl)
+  ) |>
+  mutate(
+    Prim_bland = sapply(Prim_bland, collapse_same_brand),
+    Sec_bland  = sapply(Sec_bland, collapse_same_brand)
+  )
+```
+
+```{r}
+## --- 製造日差分 (EDay) ---
+a1cPrev.lab_2 <- a1cPrev.ori_2 |>
+  filter(OD == "delta", conc == 0, ID == 1, Insp %in% c("1st","2nd")) |>
+  select(R2, Date, Insp) |>
+  pivot_wider(id_cols = R2, names_from = Insp, values_from = Date) |>
+  mutate(
+    EDay = as.numeric(`2nd` - `1st`)
+  ) |>
+  select(R2, EDay)
+
+# 製造年（最初の測定日）を別に抽出
+date_summary <- a1cPrev.ori_2 |>
+  filter(OD == "delta", ID == 1, conc == 0) |>
+  group_by(R2) |>
+  summarise(Date = min(Date), .groups = "drop")
+
+## --- gap計算 ---
+a1cPrev.lab_1 <- a1cPrev.ori_2 |>
+  filter(OD == "delta", Insp %in% c("1st","2nd"))  |>
+  pivot_wider(
+    id_cols = c(Date, month, R1, R2, Prim_Ab, Prim_bland, Sec_Ab, Sec_bland, R2_pH, OD, conc, Insp),
+    names_from = ID, values_from = meas
+  ) |>
+  mutate(
+    Mean = rowMeans(across(c(`1`, `2`)), na.rm = TRUE)
+  ) |>
+  select(month, R2, Prim_Ab, Prim_bland, Sec_Ab, Sec_bland, R2_pH, conc, Insp, Mean) |>
+  pivot_wider(
+    id_cols = c(month, R2, Prim_Ab, Prim_bland, Sec_Ab, Sec_bland, R2_pH, conc),
+    names_from = Insp, values_from = Mean
+  ) |>
+  filter(`1st` > 0) |>
+  group_by(R2) |>
+  mutate(
+    gap  = abs(`1st` - `2nd`), 
+    rmse = sqrt(mean((`1st` - `2nd`)^2, na.rm = TRUE)),
+    #rmse = sqrt(mean(((`1st` - `2nd`) * 100 / `1st`)^2, na.rm = TRUE)),
+    ewmean = mean(abs(`1st` - `2nd`) * 100 / `1st`, na.rm = TRUE),
+    fwmean = sum(abs(`1st` - `2nd`)) * 100 / sum(`1st`)
+  ) |>
+  ungroup()
+
+a1cPrev.lab_1 <- a1cPrev.lab_1 |>
+  inner_join(date_summary, by = "R2") |>
+  inner_join(ulot.a1c, by = "month")
+
+## --- QCラボデータ統合 (gapとRMSE両方) ---
+a1cPrev.lab <- a1cPrev.lab_1 |>
+  inner_join(a1cPrev.lab_2, by = "R2") |>
+  filter(R2 != "460ADB", EDay != 0, R2_pH != "blank|-") |>
+  mutate(
+    R2_pH = as.numeric(R2_pH),
+    EDay  = as.numeric(EDay),
+    gap_EDay  = gap / EDay,
+    rmse_EDay = rmse / EDay,   # ← 新しく追加
+    ewmean_EDay = ewmean / EDay,
+    fwmean_EDay = fwmean / EDay,
+    Prim_bland = factor(Prim_bland)
+  ) |>
+  group_by(R2) |>
+  filter(gap == max(gap)) |>
+  ungroup() |>
+  filter(!is.na(R2_pH))
+
+## --- ブランド別集計 ---
+a1cPrev.gap1 <- a1cPrev.lab |>
+  group_by(Prim_bland) |>
+  summarise(
+    gapM = mean(ewmean_EDay, na.rm = TRUE),
+    total = n(),
+    positive = sum(ewmean_EDay > median(a1cPrev.lab$ewmean_EDay))
+  )
+
+a1cPrev.gap2 <- a1cPrev.lab |>
+  group_by(Sec_bland) |>
+  summarise(
+    gapM = mean(ewmean_EDay, na.rm = TRUE),
+    total = n(),
+    positive = sum(ewmean_EDay > median(a1cPrev.lab$ewmean_EDay))
+  )
+```
+
+```{r}
+# ANOVA
+anova_res <- aov(ewmean_EDay ~ Prim_bland, data = a1cPrev.lab)
+pval_ano <- summary(anova_res)[[1]][["Pr(>F)"]][1]
+
+# Kruskal-Wallis
+kruskal_res <- kruskal.test(ewmean_EDay ~ Prim_bland, data = a1cPrev.lab)
+pval_kw <- kruskal_res$p.value
+
+# Dunn
+#dunnTest(ewmean_EDay ~ Prim_bland, data = a1cPrev.lab, method = "bh")
+dunn_res <- dunnTest(ewmean_EDay ~ Prim_bland, data = a1cPrev.lab, method = "bonferroni")
+dunn_tbl <- dunn_res$res
+pval_dun <- dunn_tbl |>
+  filter(Comparison == "Kitayama-L - Takanashi-K") |>
+  pull(P.adj) |>
+  round(4)
+
+
+# 四分位表の作成
+quartile.pri_tbl <- a1cPrev.lab |>
+  group_by(Prim_bland) |>
+  mutate(n = n()) |>        # 各群の n を付与
+  filter(n >= 5) |>         # n が 5 未満の群を除外
+  summarise(
+    n = first(n),           # ← ここで n をテーブルに入れる
+    Q87.5 = quantile(ewmean_EDay, 0.875, na.rm = TRUE),
+    Q75   = quantile(ewmean_EDay, 0.75, na.rm = TRUE),
+    median = quantile(ewmean_EDay, 0.5, na.rm = TRUE),
+    Q25   = quantile(ewmean_EDay, 0.25, na.rm = TRUE),
+    Q12.5 = quantile(ewmean_EDay, 0.125, na.rm = TRUE)
+      ) |>
+  mutate(
+    n = as.integer(n),   # ← ここで整数化
+    across(c(Q87.5, Q75, median, Q25, Q12.5), ~ round(.x, 1))
+  ) |>
+  as.data.frame() |>
+  tibble::column_to_rownames("Prim_bland") |>  # Sec_bland を行名に
+  t() |>                                      # 転置
+  as.data.frame() |>
+  tibble::rownames_to_column("Quartile") |>      # 行名を列に戻す
+  gt() |>
+  tab_source_note(
+    source_note = paste0("Kruskal-Wallis p-valu = ", signif(pval_kw, 3),
+                         ",",  "ANOVA p-value = ", signif(pval_ano, 3))
+  )
+
+# 縦型箱ひげ図
+a1cPrev.bar <- ggplot(a1cPrev.lab, aes(Prim_bland, ewmean_EDay)) +
+  scale_y_log10() +
+  geom_boxplot() +
+  geom_hline(
+    yintercept = median(a1cPrev.lab$ewmean_EDay, na.rm = TRUE),
+    color = "red"
+  ) +
+  geom_beeswarm(
+    aes(color = R2_pH),
+    alpha = 0.6,
+    size = 2,
+    cex = 1.2
+  ) +
+  scale_color_gradient2(
+    low = "blue", mid = "white", high = "red",
+    midpoint = median(a1cPrev.lab$R2_pH, na.rm = TRUE)
+  ) +
+  #geom_signif(
+  #  comparisons = list(c("Kitayama-L", "Takanashi-K")),
+  #  annotations = paste0("p = ", pval_dun),
+  #  y_position = c(2, 2),
+  #  tip_length = 0.01,
+  #  textsize = 3
+  #) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1)) +
+  labs(x = "", y = "EWM(log)")
+
+# 並べる（patchwork）
+a1cPrev.bar / quartile.pri_tbl
+
+showtext_auto()
+
+ggsave(
+  filename = "a1cprev primAb_bp.pdf",
+  plot = a1cPrev.bar,
+  device = cairo_pdf,
+  width = 11.7, height = 8.3, units = "in"
+)
+
+# 補足pH説明変数
+lm_pH <- lm(ewmean_EDay ~ R2_pH, data = a1cPrev.lab)
+summary(lm_pH)
+
+
+
+a1cPrev.lab |>
+  mutate(pH_group = cut(R2_pH, breaks = c(5.5, 5.7, 5.8, 5.9, 6.0), include.lowest = TRUE)) |>
+  group_by(pH_group) |>
+  summarise(
+    n = n(),
+    gap_mean = mean(ewmean_EDay, na.rm = TRUE),
+    gap_median = median(ewmean_EDay, na.rm = TRUE),
+    gap_sd = sd(ewmean_EDay, na.rm = TRUE)
+  )
+
+cor(a1cPrev.lab$R2_pH, a1cPrev.lab$ewmean_EDay, use = "complete.obs")
+
+median_pH <- median(a1cPrev.lab$R2_pH, na.rm = TRUE)
+
+a1cPrev.lab |>
+  mutate(pH_side = ifelse(R2_pH <= median_pH, "Low_pH", "High_pH")) |>
+  group_by(pH_side) |>
+  summarise(
+    gap_mean = mean(ewmean_EDay, na.rm = TRUE),
+    gap_median = median(ewmean_EDay, na.rm = TRUE),
+    n = n()
+  )
+
+a1cPrev.lab |>
+  group_by(Prim_bland) |>
+  summarise(
+    n = n(),
+    gap_mean = mean(ewmean_EDay, na.rm = TRUE),
+    gap_median = median(ewmean_EDay, na.rm = TRUE),
+    gap_sd = sd(ewmean_EDay, na.rm = TRUE),
+    gap_max = max(ewmean_EDay, na.rm = TRUE),
+    gap_min = min(ewmean_EDay, na.rm = TRUE)
+  ) |>
+  arrange(desc(gap_mean))
+
+a1cPrev.brand_summary <- a1cPrev.lab |>
+  group_by(Prim_bland) |>
+  summarise(
+    n         = n(),
+    gap_mean  = mean(ewmean_EDay, na.rm = TRUE),
+    gap_median= median(ewmean_EDay, na.rm = TRUE),
+    gap_sd    = sd(ewmean_EDay, na.rm = TRUE),
+    gap_min   = min(ewmean_EDay, na.rm = TRUE),
+    gap_max   = max(ewmean_EDay, na.rm = TRUE)
+  ) |>
+  arrange(desc(gap_mean))
+
+a1cPrev.brand_summary2 <- a1cPrev.lab |>
+  group_by(Sec_bland) |>
+  summarise(
+    n         = n(),
+    gap_mean  = mean(ewmean_EDay, na.rm = TRUE),
+    gap_median= median(ewmean_EDay, na.rm = TRUE),
+    gap_sd    = sd(ewmean_EDay, na.rm = TRUE),
+    gap_min   = min(ewmean_EDay, na.rm = TRUE),
+    gap_max   = max(ewmean_EDay, na.rm = TRUE)
+  ) |>
+  arrange(desc(gap_mean))
+
+```
+
+```{r}
+# ANOVA
+anova_res <- aov(ewmean_EDay ~ Sec_bland, data = a1cPrev.lab)
+pval_ano <- summary(anova_res)[[1]][["Pr(>F)"]][1]
+
+# Kruskal-Wallis
+welcht_res <- t.test(ewmean_EDay ~ Sec_bland, data = a1cPrev.lab)
+pval_wet <- t.test(ewmean_EDay ~ Sec_bland, data = a1cPrev.lab)$p.value
+
+# 補足pH説明変数
+lm_pH <- lm(ewmean_EDay ~ Sec_bland, data = a1cPrev.lab)
+summary(lm_pH)
+
+# Cohen’s d
+cohen.d(ewmean_EDay ~ Sec_bland, data = a1cPrev.lab)
+
+
+a1cPrev.lab |>
+  mutate(pH_group = cut(R2_pH, breaks = c(5.5, 5.7, 5.8, 5.9, 6.0), include.lowest = TRUE)) |>
+  group_by(pH_group) |>
+  summarise(
+    n = n(),
+    gap_mean = mean(ewmean_EDay, na.rm = TRUE),
+    gap_median = median(ewmean_EDay, na.rm = TRUE),
+    gap_sd = sd(ewmean_EDay, na.rm = TRUE)
+  )
+
+cor(a1cPrev.lab$R2_pH, a1cPrev.lab$ewmean_EDay, use = "complete.obs")
+
+median_pH <- median(a1cPrev.lab$R2_pH, na.rm = TRUE)
+
+a1cPrev.lab |>
+  mutate(pH_side = ifelse(R2_pH <= median_pH, "Low_pH", "High_pH")) |>
+  group_by(pH_side) |>
+  summarise(
+    gap_mean = mean(ewmean_EDay, na.rm = TRUE),
+    gap_median = median(ewmean_EDay, na.rm = TRUE),
+    n = n()
+  )
+
+a1cPrev.lab |>
+  group_by(Sec_bland) |>
+  summarise(
+    n = n(),
+    gap_mean = mean(ewmean_EDay, na.rm = TRUE),
+    gap_median = median(ewmean_EDay, na.rm = TRUE),
+    gap_sd = sd(ewmean_EDay, na.rm = TRUE),
+    gap_max = max(ewmean_EDay, na.rm = TRUE),
+    gap_min = min(ewmean_EDay, na.rm = TRUE)
+  ) |>
+  arrange(desc(gap_mean))
+
+a1cPrev.brand_summary <- a1cPrev.lab |>
+  group_by(Sec_bland) |>
+  summarise(
+    n         = n(),
+    gap_mean  = mean(ewmean_EDay, na.rm = TRUE),
+    gap_median= median(ewmean_EDay, na.rm = TRUE),
+    gap_sd    = sd(ewmean_EDay, na.rm = TRUE),
+    gap_min   = min(ewmean_EDay, na.rm = TRUE),
+    gap_max   = max(ewmean_EDay, na.rm = TRUE)
+  ) |>
+  arrange(desc(gap_mean))
+
+a1cPrev.brand_summary2 <- a1cPrev.lab |>
+  group_by(Sec_bland) |>
+  summarise(
+    n         = n(),
+    gap_mean  = mean(ewmean_EDay, na.rm = TRUE),
+    gap_median= median(ewmean_EDay, na.rm = TRUE),
+    gap_sd    = sd(ewmean_EDay, na.rm = TRUE),
+    gap_min   = min(ewmean_EDay, na.rm = TRUE),
+    gap_max   = max(ewmean_EDay, na.rm = TRUE)
+  ) |>
+  arrange(desc(gap_mean))
+
+# 四分位表の作成
+quartile_tbl <- a1cPrev.lab |>
+  group_by(Sec_bland) |>
+  mutate(n = n()) |>        # 各群の n を付与
+  filter(n >= 5) |>         # n が 5 未満の群を除外
+  summarise(
+    n = first(n),           # ← ここで n をテーブルに入れる
+    Q87.5 = quantile(ewmean_EDay, 0.875, na.rm = TRUE),
+    Q75   = quantile(ewmean_EDay, 0.75, na.rm = TRUE),
+    median = quantile(ewmean_EDay, 0.5, na.rm = TRUE),
+    Q25   = quantile(ewmean_EDay, 0.25, na.rm = TRUE),
+    Q12.5 = quantile(ewmean_EDay, 0.125, na.rm = TRUE)
+      ) |>
+  mutate(
+    n = as.integer(n),   # ← ここで整数化
+    across(c(Q87.5, Q75, median, Q25, Q12.5), ~ round(.x, 1))
+  ) |>
+  as.data.frame() |>
+  tibble::column_to_rownames("Sec_bland") |>  # Sec_bland を行名に
+  t() |>                                      # 転置
+  as.data.frame() |>
+  tibble::rownames_to_column("Quartile") |>      # 行名を列に戻す
+  gt() |>
+  tab_source_note(
+    source_note = paste0("Welch's t p-value = ", signif(pval_wet, 3))
+  )
+
+# 縦型箱ひげ図
+a1cPrev.bar <- ggplot(a1cPrev.lab, aes(Sec_bland, ewmean_EDay, color = R2_pH)) +
+  scale_y_log10() +
+  geom_boxplot() +
+  geom_hline(yintercept = median(a1cPrev.lab$ewmean_EDay, na.rm = TRUE), color = "red") +
+  geom_beeswarm(
+    aes(color = R2_pH),
+    alpha = 0.6,
+    size = 2,
+    cex = 1.2
+  ) +
+  scale_color_gradient2(
+    low = "blue", mid = "white", high = "red",
+    midpoint = median(a1cPrev.lab$R2_pH, na.rm = TRUE)
+  ) +
+  theme_minimal() +
+  labs(x = "", y = "EWM(log)")
+
+# 並べる（patchwork）
+a1cPrev.bar | quartile_tbl
+
+showtext_auto()
+ggsave(
+  filename = "a1cprev SecAb_bp.pdf",
+  plot = a1cPrev.bar,
+  device = cairo_pdf,
+  width = 11.7, height = 8.3, units = "in"
+)
+```
+
+```{r}
+a1cPrev.lab <- a1cPrev.lab |>
+  mutate(pH_bin = cut(R2_pH, breaks = 10))  # 自動で10区間に分割
+
+ggplot(a1cPrev.lab, aes(x = R2_pH, y = ewmean_EDay)) +
+  geom_point(alpha = 0.6, size = 2, color = "steelblue") +
+  geom_smooth(method = "lm", se = TRUE, color = "red") +
+  theme_minimal() +
+  labs(title = "pHと劣化度の関係（全体）",
+       x = "R2_pH",
+       y = "ewmean_EDay")
+
+ggplot(a1cPrev.lab, aes(x = cut(R2_pH, breaks = 10), y = ewmean_EDay, color = R2_pH)) +
+  geom_boxplot(outlier.colour = "black", outlier.alpha = 0.7) +
+  geom_beeswarm(alpha = 0.6, size = 2) +
+  coord_flip() +
+  geom_hline(yintercept = median(a1cPrev.lab$ewmean_EDay, na.rm = TRUE), color = "red") +
+  scale_color_gradient2(low = "blue", mid = "white", high = "red",
+                        midpoint = median(a1cPrev.lab$R2_pH, na.rm = TRUE)) +
+  theme_minimal() +
+  labs(x = "pH",
+       y = "RMSE")
+
+# ANOVA
+anova_res <- aov(ewmean_EDay ~ pH_bin, data = a1cPrev.lab)
+pval_ano <- summary(anova_res)[[1]][["Pr(>F)"]][1]
+
+# Kruskal-Wallis
+kruskal_res <- kruskal.test(ewmean_EDay ~ pH_bin, data = a1cPrev.lab)
+pval_kw <- kruskal_res$p.value
+
+# Dunn
+dunnTest(ewmean_EDay ~ pH_bin, data = a1cPrev.lab, method = "bh")
+
+dunn_res <- dunnTest(ewmean_EDay ~ pH_bin, data = a1cPrev.lab, method = "bonferroni")
+dunn_tbl <- dunn_res$res
+pval_dun <- dunn_tbl |>
+  filter(Comparison == "Kitayama-L - Takanashi-K") |>
+  pull(P.adj) |>
+  round(4)
+
+
+# 四分位表の作成
+quartile.pri_tbl <- a1cPrev.lab |>
+  group_by(pH_bin) |>
+    mutate(n = n()) |>        # 各群の n を付与
+  filter(n >= 5) |>         # n が 5 未満の群を除外
+  summarise(
+    Q87.5 = quantile(ewmean_EDay, 0.875, na.rm = TRUE),
+    Q75   = quantile(ewmean_EDay, 0.75, na.rm = TRUE),
+    median = quantile(ewmean_EDay, 0.5, na.rm = TRUE),
+    Q25   = quantile(ewmean_EDay, 0.25, na.rm = TRUE),
+    Q12.5 = quantile(ewmean_EDay, 0.125, na.rm = TRUE)
+      ) |>
+  mutate(across(-pH_bin, ~ round(.x, 1))) |>  # Sec_bland以外を丸める
+  as.data.frame() |>
+  tibble::column_to_rownames("pH_bin") |>  # Sec_bland を行名に
+  t() |>                                      # 転置
+  as.data.frame() |>
+  tibble::rownames_to_column("Quartile") |>      # 行名を列に戻す
+  gt() |>
+  tab_source_note(
+    source_note = paste0("Kruskal-Wallis p-valu = ", signif(pval_kw, 3),
+                         ",",  "ANOVA p-value = ", signif(pval_ano, 3))
+  )
+
+# 縦型箱ひげ図
+pbbox.pri <- ggplot(a1cPrev.lab, aes(pH_bin, ewmean_EDay, color = R2_pH)) +
+  scale_y_log10() +
+  geom_boxplot() +
+  geom_hline(yintercept = median(a1cPrev.lab$ewmean_EDay, na.rm = TRUE), color = "red") +
+  geom_beeswarm(alpha = 0.6, size = 2) +
+  geom_beeswarm(aes(color = R2_pH), size = 2, cex = 1.2) +
+  scale_color_gradient2(
+    low = "blue", mid = "white", high = "red",
+    midpoint = median(a1cPrev.lab$R2_pH, na.rm = TRUE)
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1)) +
+  labs(x = "", y = "EWM(log)")
+
+# 並べる（patchwork）
+pbbox.pri / quartile.pri_tbl
+
+kruskal.test(ewmean_EDay ~ pH_bin, data = a1cPrev.lab)
+dunnTest(ewmean_EDay ~ pH_bin, data = a1cPrev.lab, method = "bh")  # Benjamini-Hochberg補正
+
+# ANOVA
+anova_res <- aov(ewmean_EDay ~ pH_bin, data = a1cPrev.lab)
+summary(anova_res)
+```
+
+```{r}
+a1cPrev.lab <- a1cPrev.lab |>
+  mutate(
+    pH_split2 = cut(
+      R2_pH,
+      breaks = c(-Inf, 5.73, Inf),
+      labels = c("<5.73", ">=5.73")
+    )
+  )
+
+# ANOVA
+anova_res <- aov(ewmean_EDay ~ pH_split2, data = a1cPrev.lab)
+pval_ano <- summary(anova_res)[[1]][["Pr(>F)"]][1]
+
+# Kruskal-Wallis
+kruskal_res <- kruskal.test(ewmean_EDay ~ pH_split2, data = a1cPrev.lab)
+pval_kw <- kruskal_res$p.value
+
+# welch's t
+welcht_res <- t.test(ewmean_EDay ~ Sec_bland, data = a1cPrev.lab)
+pval_wet <- t.test(ewmean_EDay ~ Sec_bland, data = a1cPrev.lab)$p.value
+
+# Cohen’s d
+cohen.d(ewmean_EDay ~ pH_split2, data = a1cPrev.lab)
+
+
+dunn_res <- dunnTest(ewmean_EDay ~ pH_split2, data = a1cPrev.lab, method = "bonferroni")
+dunn_tbl <- dunn_res$res
+pval_dun <- dunn_tbl |>
+  filter(Comparison == "Kitayama-L - Takanashi-K") |>
+  pull(P.adj) |>
+  round(4)
+
+
+pbbox.pri <- ggplot(a1cPrev.lab, aes(pH_split2, ewmean_EDay, color = R2_pH)) +
+  scale_y_log10() +
+  geom_boxplot() +
+  geom_hline(yintercept = median(a1cPrev.lab$ewmean_EDay, na.rm = TRUE), color = "red") +
+  geom_beeswarm(alpha = 0.6, size = 2) +
+  geom_beeswarm(aes(color = R2_pH), size = 2, cex = 1.2) +
+  scale_color_gradient2(
+    low = "blue", mid = "white", high = "red",
+    midpoint = median(a1cPrev.lab$R2_pH, na.rm = TRUE)
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1)) +
+  labs(x = "", y = "EWM(log)")
+
+# 四分位表の作成
+quartile.pri_tbl <- a1cPrev.lab |>
+  group_by(pH_split2) |>
+    mutate(n = n()) |>        # 各群の n を付与
+  filter(n >= 5) |>         # n が 5 未満の群を除外
+  summarise(
+    Q87.5 = quantile(ewmean_EDay, 0.875, na.rm = TRUE),
+    Q75   = quantile(ewmean_EDay, 0.75, na.rm = TRUE),
+    median = quantile(ewmean_EDay, 0.5, na.rm = TRUE),
+    Q25   = quantile(ewmean_EDay, 0.25, na.rm = TRUE),
+    Q12.5 = quantile(ewmean_EDay, 0.125, na.rm = TRUE)
+      ) |>
+  mutate(across(-pH_split2, ~ round(.x, 1))) |>  # Sec_bland以外を丸める
+  as.data.frame() |>
+  tibble::column_to_rownames("pH_split2") |>  # Sec_bland を行名に
+  t() |>                                      # 転置
+  as.data.frame() |>
+  tibble::rownames_to_column("Quartile") |>      # 行名を列に戻す
+  gt() |>
+  tab_source_note(
+    source_note = paste0("Welch's t p-value = ", signif(pval_wet, 3))
+  )
+
+# 並べる（patchwork）
+pbbox.pri | quartile.pri_tbl
+```
+
+```{r}
+## --- 共通関数: ブランド別 pH vs 劣化度 ---
+plot_brand_scatter <- function(data, summary, brand_col) {
+  ggplot(data, aes(x = R2_pH, y = ewmean_EDay, color = .data[[brand_col]])) +
+    scale_y_log10() +
+    geom_point(size = 3, alpha = 0.8) +
+    gghighlight() +
+    geom_hline(yintercept = median(data$ewmean_EDay, na.rm = TRUE), color = "red") +
+    geom_mark_ellipse() +
+    geom_text_npc(
+      data = summary,
+      aes(npcx = "left", npcy = "top",
+          label = paste(signif(gapM, digits = 2.5), "\n",
+                        signif(positive * 100 / total, 2), "%")),
+      colour = "black", size = 3
+    ) +
+    theme_minimal() +
+    labs(y = "RMSE") +
+    theme(legend.position = "none") +
+    facet_wrap(vars(.data[[brand_col]]))
+}
+
+## --- 一次抗体 ---
+a1cPrev.gra1 <- plot_brand_scatter(a1cPrev.lab, a1cPrev.gap1, "Prim_bland")
+
+## --- 二次抗体 ---
+a1cPrev.gra2 <- plot_brand_scatter(a1cPrev.lab, a1cPrev.gap2, "Sec_bland")
+
+a1cPrev.gra1
+a1cPrev.gra2
+
+# ブランドごとの相関係数を計算
+cor_summary <- a1cPrev.lab |>
+  group_by(Prim_bland) |>
+  do({
+    fit <- lm(ewmean_EDay ~ R2_pH, data = .)
+    tibble(
+      intercept = coef(fit)[1],
+      slope     = coef(fit)[2]
+    )
+  }) |>
+  ungroup() |>
+  mutate(
+    label = paste0("y = ",
+                   round(intercept, 2), " + ",
+                   round(slope, 2), "x")
+  )
+
+#  summarise(
+#    cor_r = cor(R2_pH, ewmean_EDay, use = "complete.obs"),
+#    .groups = "drop"
+#  )
+
+# 回帰直線＋散布図
+ggplot(a1cPrev.lab, aes(x = R2_pH, y = ewmean_EDay, color = Prim_bland)) +
+  scale_y_log10() +
+  geom_point(alpha = 0.7, size = 3) +
+  geom_smooth(method = "lm", se = FALSE) +
+  facet_wrap(~Prim_bland) +
+  geom_text(
+    data = cor_summary,
+    aes(x = min(a1cPrev.lab$R2_pH, na.rm = TRUE),
+        y = max(a1cPrev.lab$ewmean_EDay, na.rm = TRUE),
+        label = label),     #paste0("r = ", round(cor_r, 2))),
+    inherit.aes = FALSE,
+    hjust = 0, vjust = 1, size = 4, color = "black"
+  ) +
+  theme_minimal() +
+  labs(
+    x = "R2_pH",
+    y = "RMSE"
+  )
+
+#UMA_Ab Lot
+UMAlot.lab <- a1cPrev.lab |>
+  filter(str_detect(Prim_bland, "UMA")) |>
+  group_by(Prim_Ab) |>
+  slice_max(order_by = ewmean_EDay, n = 1) |>
+  ungroup()
+
+a1cPrev.graU <- ggplot(
+  filter(a1cPrev.lab, str_detect(Prim_bland, "UMA")),
+  aes(Date, ewmean_EDay, color = R2_pH, group = Prim_Ab)
+) +
+  scale_y_log10() +
+  geom_point(size = 2, alpha = 1) +
+  gghighlight(use_direct_label = FALSE) +
+  geom_hline(yintercept = median(a1cPrev.lab$ewmean_EDay), color = "red") +
+  scale_color_gradient2(
+    low = "blue",
+    mid = "white",
+    high = "red",
+    midpoint = median(a1cPrev.lab$R2_pH, na.rm = TRUE)
+  ) +
+  labs(y = "RMSE") +
+  theme(legend.position = "right") +
+  facet_wrap(Prim_Ab ~ ., ncol = 5)
+
+a1cPrev.graU
+```
+
+```{r}
+# UMA精製品のうち、RMSE上位10件を抽出
+top10 <- a1cPrev.lab |>
+  arrange(ewmean_EDay) |>
+  slice(1:10)
+
+# UMA精製品のうち、RMSE上位10件を抽出
+wrost10 <- a1cPrev.lab |>
+  arrange(desc(ewmean_EDay)) |>
+  slice(1:10)
+
+a1cPrev.ys <- ggplot(a1cPrev.lab, aes(x = Date, y = ewmean_EDay, color = R2_pH)) +
+  geom_point(size = 3) +
+  geom_smooth(method = "lm", se = FALSE, color = "black") +  # 回帰直線を追加
+  geom_hline(yintercept = mean(a1cPrev.lab$ewmean_EDay, na.rm = TRUE), color = "red", linetype = "dashed") +  # 平均値の赤線
+  scale_color_gradient2(
+    low = "blue", mid = "white", high = "red",
+    midpoint = median(a1cPrev.lab$R2_pH, na.rm = TRUE)
+  ) +
+  theme_minimal() +
+  labs(
+    x = "Date",
+    y = "RMSE",
+    color = "R2_pH"
+  ) +
+  theme(legend.position = "none")
+
+a1cPrevlog.ys <- ggplot(a1cPrev.lab, aes(x = Date, y = ewmean_EDay, color = R2_pH)) +
+  scale_y_log10() +
+  geom_point(size = 3) +
+  scale_color_gradient2(
+    low = "blue", mid = "white", high = "red",
+    midpoint = median(a1cPrev.lab$R2_pH, na.rm = TRUE)
+  ) +
+
+  # ★ ワースト10の点を黒枠・塗りなしで強調
+  geom_point(
+    data = wrost10,
+    aes(Date, ewmean_EDay),
+    size = 4,
+    shape = 21,
+    stroke = 1,
+    fill = NA,
+    color = "red"
+  ) +
+
+  # ★ ラベルは背景なし・枠なしのテキストだけ
+  geom_text_repel(
+    data = wrost10,
+    aes(Date, ewmean_EDay, label = format(Date, "%Y-%m-%d")),
+    size = 3,
+    color = "black",
+    box.padding = 0.3,
+    point.padding = 0.2,
+    min.segment.length = 0
+  ) +
+  # ★ ワースト10の点を黒枠・塗りなしで強調
+  geom_point(
+    data = top10,
+    aes(Date, ewmean_EDay),
+    size = 4,
+    shape = 21,
+    stroke = 1,
+    fill = NA,
+    color = "blue"
+  ) +
+
+  # ★ ラベルは背景なし・枠なしのテキストだけ
+  geom_text_repel(
+    data = top10,
+    aes(Date, ewmean_EDay, label = format(Date, "%Y-%m-%d")),
+    size = 3,
+    color = "black",
+    box.padding = 0.3,
+    point.padding = 0.2,
+    min.segment.length = 0
+  ) +
+
+  theme_minimal() +
+  labs(
+    x = "Date",
+    y = "EWM(log)",
+    color = "R2_pH"
+  ) +
+  theme(legend.position = "bottom")
+
+
+a1cPrevlog.ys
+```
+
+```{r}
+# ---- Top10 / Worst10 抽出 ----
+a1cPrev.t10 <- a1cPrev.lab |>
+  arrange(ewmean_EDay) |>
+  head(10)
+
+a1cPrev.w10 <- a1cPrev.lab |>
+  arrange(ewmean_EDay) |>
+  tail(10)
+
+# ---- 共通プロット関数 ----
+plot_std <- function(target_lab) {
+
+  # facet の順序を ewmean_EDay 順に揃える
+  target_lab <- target_lab |>
+    arrange(ewmean_EDay) |>
+    distinct(R2, .keep_all = TRUE) |>
+    mutate(R2 = factor(R2, levels = R2))
+
+
+  ggplot(
+    a1cPrev.ori |> filter(R2 %in% target_lab$R2),
+    aes(conc, meas, color = Insp, group = interaction(R2, Date, Insp))
+  ) +
+    geom_line(stat = "summary", fun = mean, size = 0.8) +
+      scale_color_manual(
+    values = c(
+      "1st" = "#C73E3E",
+      "2nd" = "#005CAF",
+      "3rd" = "#FBE251"
+    )
+  ) +
+    geom_text_npc(
+      data = target_lab,
+      aes(
+        npcx = "left", npcy = "top",
+        label = paste0(Prim_bland,  ":", Prim_Ab, "\n",
+                       Sec_bland, ":", Sec_Ab, "\n",
+                       signif(ewmean_EDay, digits = 2.5), "/pH", R2_pH
+        )
+      ),
+      colour = "black", size = 2
+    ) +
+    labs(x = "a1c(%)", y = "OD") +
+    facet_wrap(R2 ~ ., scales = "fixed", ncol = 5)
+}
+
+# ---- プロット生成 ----
+a1cPrev.stdt10 <- plot_std(a1cPrev.t10)
+a1cPrev.stdw10 <- plot_std(a1cPrev.w10)
+
+# ---- 上下に並べる ----
+a1cPrev.stdt10 + a1cPrev.stdw10 +
+  plot_layout(ncol = 1, heights = c(1, 1))
+```
