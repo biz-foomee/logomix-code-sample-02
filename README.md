@@ -13,4 +13,3 @@ Markdown
    ※入力用ファイル"HbA1c_InternalQC.xlsx"が同じフォルダ内に展開されていることをご確認ください
 3. `analysis_prevlot.Rmd` を開く
 4. Run All または Knit
-```
