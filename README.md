@@ -10,6 +10,7 @@ Markdown
 ### 【動かし方の注意点】
 1. Repository を ZIP でダウンロード
 2. 展開する
+   ※入力用ファイル"HbA1c_InternalQC.xlsx"が同じフォルダ内に展開されていることをご確認ください
 3. `analysis_prevlot.Rmd` を開く
-6. Run All または Knit
+4. Run All または Knit
 ```
