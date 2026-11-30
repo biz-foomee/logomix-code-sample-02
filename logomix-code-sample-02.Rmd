@@ -91,7 +91,7 @@ calc_rmse <- function(df1, df2) {
 
 ```{r}
 ## import
-a1cPrev.acc <- read_excel("D:/R/data/inventory_data/hba1c2/HbA1c_InternalQC.xlsx",
+a1cPrev.acc <- read_excel("HbA1c_InternalQC.xlsx",
                           sheet = "A1c(2comp-UMA)", skip = 1, guess_max = 10000
                           )
 
@@ -126,12 +126,12 @@ a1cPrev.ori <- data.frame(t(a1cPrev.acc)) %>%
 ## --- 抗体ブランド判定関数（自分専用） ---
 detect_brand <- function(ab) {
   case_when(
-    grepl("P\\d{8}$", ab) ~ "Fitzgerald",
-    grepl("^\\d{3}/", ab) ~ "ADVY",
-    grepl("^\\d{4}-\\d{6}", ab) ~ "ATTO_MOL",
-    grepl("^\\d{2}\\w{1}\\d", ab) ~ "Takanashi-K",
-    grepl("^MM", ab) ~ "Kitayama-L",
-    grepl("\\d{3}\\w{3}", ab) ~ "UMA",
+    grepl("P\\d{8}$", ab) ~ "Co.F",
+    grepl("^\\d{3}/", ab) ~ "Co.A",
+    grepl("^\\d{4}-\\d{6}", ab) ~ "Co.AM",
+    grepl("^\\d{2}\\w{1}\\d", ab) ~ "Co.T",
+    grepl("^MM", ab) ~ "Co.K",
+    grepl("\\d{3}\\w{3}", ab) ~ "Co.U",
     TRUE ~ "unknown"
   )
 }
@@ -285,7 +285,7 @@ pval_kw <- kruskal_res$p.value
 dunn_res <- dunnTest(ewmean_EDay ~ Prim_bland, data = a1cPrev.lab, method = "bonferroni")
 dunn_tbl <- dunn_res$res
 pval_dun <- dunn_tbl |>
-  filter(Comparison == "Kitayama-L - Takanashi-K") |>
+  filter(Comparison == "Co.K - Co.T") |>
   pull(P.adj) |>
   round(4)
 
@@ -680,7 +680,7 @@ cohen.d(ewmean_EDay ~ pH_split2, data = a1cPrev.lab)
 dunn_res <- dunnTest(ewmean_EDay ~ pH_split2, data = a1cPrev.lab, method = "bonferroni")
 dunn_tbl <- dunn_res$res
 pval_dun <- dunn_tbl |>
-  filter(Comparison == "Kitayama-L - Takanashi-K") |>
+  filter(Comparison == "Co.K - Co.T") |>
   pull(P.adj) |>
   round(4)
 
@@ -801,13 +801,13 @@ ggplot(a1cPrev.lab, aes(x = R2_pH, y = ewmean_EDay, color = Prim_bland)) +
 
 #UMA_Ab Lot
 UMAlot.lab <- a1cPrev.lab |>
-  filter(str_detect(Prim_bland, "UMA")) |>
+  filter(str_detect(Prim_bland, "Co.U")) |>
   group_by(Prim_Ab) |>
   slice_max(order_by = ewmean_EDay, n = 1) |>
   ungroup()
 
 a1cPrev.graU <- ggplot(
-  filter(a1cPrev.lab, str_detect(Prim_bland, "UMA")),
+  filter(a1cPrev.lab, str_detect(Prim_bland, "Co.U")),
   aes(Date, ewmean_EDay, color = R2_pH, group = Prim_Ab)
 ) +
   scale_y_log10() +
